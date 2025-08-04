@@ -13,6 +13,8 @@ if 'total_cost_base' not in st.session_state:
     st.session_state.total_cost_base = None
 if 'battery_adjusted_cost' not in st.session_state:
     st.session_state.battery_adjusted_cost = None
+if 'total_spot_ppa_no_battery_cost' not in st.session_state: # NEW
+    st.session_state.total_spot_ppa_no_battery_cost = None # NEW
 if 'total_demand_mwh' not in st.session_state:
     st.session_state.total_demand_mwh = None
 if 'demand_df' not in st.session_state:
@@ -44,7 +46,7 @@ if 'demand_option' not in st.session_state:
 
 
 # Define all available countries (make it globally accessible)
-all_countries = ["Austria", "Belgium", "Bulgaria", "Croatia", "Czechia", "Denmark", "Estonia", "Finland", "France", "Germany", "Greece", "Hungary", "Italy", "Latvia", "Lithuania", "Luxembourg", "Netherlands", "Norway", "Poland", "Portugal", "Romania", "Slovakia", "Slovenia", "Spain", "Sweden", "Switzerland"]
+all_countries = ["Austria", "Belgium", "Bulgaria", "Croatia", "Czechia", "Denmark", "Estonia", "Finland", "France", "Germany", "Greece", "Hungary", "Italy", "Latvia", "Lithuania", "Luxembourg", "Netherlands", "Norway", "Poland", "Portugal", "Romania", "Slovakia", "Slovenia", "Spain", "Sweden", "SE3", "Switzerland"]
 
 # Load CO2 Emission Data once globally
 co2_data_dir = os.path.join("data", "co2")
@@ -79,11 +81,14 @@ def calculate_metrics_for_country(
         "Demand Profile": demand_option,
         "Total Spot Cost (€)": None,
         "Total Cost with Battery (€)": None,
-        "Total Hybrid Cost (€)": None,
+        "Total Cost (Spot + PPA, No Battery) (€)": None, # NEW
+        "Total Cost (Spot + PPA, with Battery) (€)": None, # RENAMED from Total Hybrid Cost (€)
         "LCOE (Spot) (€/MWh)": None,
+        "LCOE (Spot + PPA, No Battery) (€/MWh)": None, # NEW
         "LCOE (Battery) (€/MWh)": None,
-        "LCOE (Hybrid) (€/MWh)": None,
-        "Total CO2 Emissions (tonnes CO2eq)": None
+        "LCOE (Spot + PPA, with Battery) (€/MWh)": None, # RENAMED from LCOE (Hybrid) (€/MWh)
+        "Total CO2 Emissions (tonnes CO2eq)": None,
+        "Total Demand (MWh)": None # Added for clarity and use in comparison
     }
 
     try:
@@ -131,6 +136,7 @@ def calculate_metrics_for_country(
         total_demand_mwh = merged_df["demand_kWh"].sum() / 1000
 
         results["Total Spot Cost (€)"] = total_cost_base
+        results["Total Demand (MWh)"] = total_demand_mwh # Store total demand
 
         # CO2 Emission Factor Lookup
         emission_factor_g_per_kWh = 0.0
@@ -141,8 +147,6 @@ def calculate_metrics_for_country(
             ]
             if not filtered_emission.empty:
                 emission_factor_g_per_kWh = filtered_emission['gCO2/kWh'].iloc[0]
-            # else:
-            #     st.warning(f"CO2 emission factor not found for {selected_country} in {selected_year} in carbon.csv.")
         
         if total_demand_mwh > 0:
             total_co2_emissions_tonnes = (total_demand_mwh * 1000 * emission_factor_g_per_kWh) / 1_000_000
@@ -150,9 +154,23 @@ def calculate_metrics_for_country(
             total_co2_emissions_tonnes = 0
         results["Total CO2 Emissions (tonnes CO2eq)"] = total_co2_emissions_tonnes
 
-        battery_adjusted_cost = total_cost_base
-        total_hybrid_cost = total_cost_base # Default to spot cost
+        # NEW CALCULATION: Total Spot+PPA Cost (No Battery) - Always based on original demand
+        total_spot_ppa_no_battery_cost = 0.0
+        for idx in merged_df.index:
+            demand_mwh_original = merged_df.at[idx, 'demand_kWh'] / 1000
+            spot_price = merged_df.at[idx, 'price']
+            
+            # CORRECTED: Use hedge_volume directly as hourly PPA capacity
+            hedge_used_hourly_no_battery = min(demand_mwh_original, hedge_volume)
+            spot_used_hourly_no_battery = max(0.0, demand_mwh_original - hedge_used_hourly_no_battery)
+            
+            total_spot_ppa_no_battery_cost += (spot_price * spot_used_hourly_no_battery) + (ppa_price_eur_mwh * hedge_used_hourly_no_battery)
         
+        results["Total Cost (Spot + PPA, No Battery) (€)"] = total_spot_ppa_no_battery_cost
+
+        battery_adjusted_cost = total_cost_base # Default to spot cost if no battery
+        total_cost_spot_ppa_with_battery = None # Initialize this
+
         if use_battery:
             merged_df["date"] = merged_df["timestamp"].dt.date
             savings = []
@@ -162,7 +180,6 @@ def calculate_metrics_for_country(
                 charge_hours = sorted_group.head(storage_hours)
                 discharge_hours = sorted_group.tail(storage_hours)
                 
-                # Ensure battery_capacity and storage_hours are not zero to avoid division by zero
                 hourly_battery_power = battery_capacity / storage_hours if storage_hours > 0 else 0
                 
                 charge_cost = (charge_hours["price"] / 1000 * (hourly_battery_power * 1000)).sum()
@@ -173,7 +190,7 @@ def calculate_metrics_for_country(
             battery_adjusted_cost = total_cost_base - sum(savings)
             results["Total Cost with Battery (€)"] = battery_adjusted_cost
 
-            # Recalculate hybrid cost with battery optimization
+            # Recalculate hybrid cost with battery optimization (now "Spot + PPA with Battery")
             merged_df_hybrid = merged_df.copy()
             merged_df_hybrid['battery_used_mwh'] = 0.0
             merged_df_hybrid['hedge_used_mwh'] = 0.0
@@ -206,13 +223,15 @@ def calculate_metrics_for_country(
                     
                     remaining_demand_after_battery = demand_mwh - battery_available
                     
-                    hedge_used_hourly = min(remaining_demand_after_battery, hedge_volume / 24)
+                    # CORRECTED: Use hedge_volume directly as hourly PPA capacity
+                    hedge_used_hourly = min(remaining_demand_after_battery, hedge_volume)
                     spot_used_hourly = max(0.0, remaining_demand_after_battery - hedge_used_hourly)
 
                     merged_df_hybrid.at[idx, 'battery_used_mwh'] = battery_available
                     merged_df_hybrid.at[idx, 'hedge_used_mwh'] = hedge_used_hourly
                     merged_df_hybrid.at[idx, 'spot_used_mwh'] = spot_used_hourly
 
+                    merged_df_hybrid.at[idx, 'battery_cost'] = 0.0 # This line was copied, seems to be a placeholder
                     merged_df_hybrid.at[idx, 'hedge_settlement'] = (ppa_price_eur_mwh - spot_price) * hedge_used_hourly
                     merged_df_hybrid.at[idx, 'spot_cost'] = spot_price * spot_used_hourly
                     
@@ -220,29 +239,25 @@ def calculate_metrics_for_country(
                         merged_df_hybrid.at[idx, 'spot_cost']
                         + (ppa_price_eur_mwh * hedge_used_hourly)
                     )
-            total_hybrid_cost = merged_df_hybrid['hybrid_cost_hourly'].sum()
-            results["Total Hybrid Cost (€)"] = total_hybrid_cost
-        else: # If no battery, hybrid cost is just spot minus hedge benefits (simple PPA)
-            total_hybrid_cost_no_battery = 0
-            for idx in merged_df.index:
-                demand_mwh = merged_df.at[idx, 'demand_kWh'] / 1000
-                spot_price = merged_df.at[idx, 'price']
-                
-                hedge_used_hourly = min(demand_mwh, hedge_volume / 24)
-                spot_used_hourly = max(0.0, demand_mwh - hedge_used_hourly)
-                
-                total_hybrid_cost_no_battery += (spot_price * spot_used_hourly) + (ppa_price_eur_mwh * hedge_used_hourly)
-            
-            total_hybrid_cost = total_hybrid_cost_no_battery
-            results["Total Hybrid Cost (€)"] = total_hybrid_cost
+            total_cost_spot_ppa_with_battery = merged_df_hybrid['hybrid_cost_hourly'].sum() # Assign to new variable
+            results["Total Cost (Spot + PPA, with Battery) (€)"] = total_cost_spot_ppa_with_battery
+        # Removed the 'else' block that calculated total_hybrid_cost_no_battery,
+        # as it's now covered by total_spot_ppa_no_battery_cost explicitly.
 
         # LCOE calculations
         if total_demand_mwh > 0:
             results["LCOE (Spot) (€/MWh)"] = total_cost_base / total_demand_mwh
+            
+            # LCOE for Spot + PPA (No Battery)
+            if results["Total Cost (Spot + PPA, No Battery) (€)"] is not None:
+                results["LCOE (Spot + PPA, No Battery) (€/MWh)"] = results["Total Cost (Spot + PPA, No Battery) (€)"] / total_demand_mwh
+            
             if use_battery and results["Total Cost with Battery (€)"] is not None:
                 results["LCOE (Battery) (€/MWh)"] = results["Total Cost with Battery (€)"] / total_demand_mwh
-            if results["Total Hybrid Cost (€)"] is not None:
-                results["LCOE (Hybrid) (€/MWh)"] = results["Total Hybrid Cost (€)"] / total_demand_mwh
+            
+            # LCOE for Spot + PPA (with Battery)
+            if results["Total Cost (Spot + PPA, with Battery) (€)"] is not None: # Use the new key
+                results["LCOE (Spot + PPA, with Battery) (€/MWh)"] = results["Total Cost (Spot + PPA, with Battery) (€)"] / total_demand_mwh
 
     except Exception as e:
         # st.error(f"Error calculating metrics for {selected_country}: {e}")
@@ -365,7 +380,7 @@ with tab1:
                 country_code_map = {
                     "Austria": "at", "Belgium": "be", "Bulgaria": "bg", "Croatia": "hr","Czechia": "cz","Denmark": "dk","Estonia": "ee","Finland": "fi",
                     "France": "fr","Germany": "de","Greece": "gr","Hungary": "hu","Italy": "it","Latvia": "lv","Lithuania": "lt","Luxembourg": "lu","Netherlands": "nl",
-                    "Norway": "no","Poland": "pl","Portugal": "pt","Romania": "ro","Slovakia": "sk","Slovenia": "si","Spain": "es","Sweden": "se","Switzerland": "ch"
+                    "Norway": "no","Poland": "pl","Portugal": "pt","Romania": "ro","Slovakia": "si","Slovenia": "si","Spain": "es","Sweden": "se","SE3": "se","Switzerland": "ch"
                 }
                 country_code = country_code_map.get(country_option, "").lower()
                 if country_code:
@@ -384,84 +399,37 @@ with tab1:
                     raise KeyError("Required price column not found in merged data.")
                 merged_df["hourly_cost"] = (merged_df["price"] / 1000) * merged_df["demand_kWh"]
                 
-                st.session_state.total_cost_base = merged_df["hourly_cost"].sum()
-                st.session_state.total_demand_mwh = merged_df["demand_kWh"].sum() / 1000
-
-                if st.session_state.total_demand_mwh is not None and st.session_state.total_demand_mwh > 0:
-                    total_demand_kwh = st.session_state.total_demand_mwh * 1000
-                    st.session_state.total_co2_emissions_tonnes = (total_demand_kwh * emission_factor_g_per_kWh) / 1_000_000
-                else:
-                    st.session_state.total_co2_emissions_tonnes = 0
-
-
-                if use_battery:
-                    merged_df["date"] = merged_df["timestamp"].dt.date
-                    savings = []
-                    daily_groups = merged_df.groupby("date")
-                    for _, group in daily_groups:
-                        sorted_group = group.sort_values(by="price")
-                        charge_hours = sorted_group.head(st.session_state.storage_hours)
-                        discharge_hours = sorted_group.tail(st.session_state.storage_hours)
-                        
-                        hourly_battery_power = st.session_state.battery_capacity / st.session_state.storage_hours if st.session_state.storage_hours > 0 else 0
-
-                        charge_cost = (charge_hours["price"] / 1000 * (hourly_battery_power * 1000)).sum()
-                        discharge_value = (discharge_hours["price"] / 1000 * (hourly_battery_power * 1000) * (st.session_state.efficiency / 100) * (st.session_state.dod / 100)).sum()
-                        net_saving = discharge_value - charge_cost
-                        savings.append(net_saving)
-                    
-                    st.session_state.battery_adjusted_cost = st.session_state.total_cost_base - sum(savings)
-                else:
-                    st.session_state.battery_adjusted_cost = None # Explicitly set to None if battery not used
-                
-                # These are set in Tab2 sidebar now, so ensure they are consistent in session_state for Tab5
-                # For Tab1, we can use placeholder values or the last used from Tab2 if they exist
-                # Or, even better, make them actual inputs in Tab1 if they drive main optimization logic.
-                # For now, let's ensure they exist in session state.
+                # Ensure PPA price and hedge volume are in session state for calculate_metrics_for_country
                 if 'ppa_price_eur_mwh' not in st.session_state:
                     st.session_state.ppa_price_eur_mwh = 40.0
                 if 'hedge_volume' not in st.session_state:
                     st.session_state.hedge_volume = 6.0
 
-                # Calculate total_hybrid_cost here, ensuring it uses potentially battery-optimized logic
-                total_hybrid_cost_temp = 0
-                merged_df_hybrid_temp = merged_df.copy()
-                merged_df_hybrid_temp['battery_used_mwh'] = 0.0
-                merged_df_hybrid_temp['hedge_used_mwh'] = 0.0
-                merged_df_hybrid_temp['spot_used_mwh'] = 0.0
-                merged_df_hybrid_temp['hedge_settlement'] = 0.0
-                merged_df_hybrid_temp['spot_cost'] = 0.0
-                merged_df_hybrid_temp['hybrid_cost_hourly'] = 0.0
+                # Call the main calculation function
+                calculated_results = calculate_metrics_for_country(
+                    selected_country=country_option,
+                    selected_year=year_option,
+                    demand_option=demand_option,
+                    use_battery=use_battery,
+                    battery_capacity=st.session_state.battery_capacity,
+                    efficiency=st.session_state.efficiency,
+                    dod=st.session_state.dod,
+                    storage_hours=st.session_state.storage_hours,
+                    ppa_price_eur_mwh=st.session_state.ppa_price_eur_mwh,
+                    hedge_volume=st.session_state.hedge_volume,
+                    df_carbon_data=df_carbon
+                )
 
-                for idx in merged_df_hybrid_temp.index:
-                    demand_mwh = merged_df_hybrid_temp.at[idx, 'demand_kWh'] / 1000
-                    spot_price = merged_df_hybrid_temp.at[idx, 'price']
-                    
-                    battery_available_hourly = 0.0
-                    if use_battery and st.session_state.storage_hours > 0 and st.session_state.battery_capacity > 0:
-                        usable_capacity = st.session_state.battery_capacity * (st.session_state.efficiency / 100) * (st.session_state.dod / 100)
-                        battery_power_limit = st.session_state.battery_capacity / float(st.session_state.storage_hours)
-                        
-                        # Simplified for main tab for now, assuming battery optimizes for arbitrage
-                        # In reality, this would need the full daily optimization loop for 'hybrid_cost_hourly'
-                        # For consistency with PPA tab, the full loop should be here too.
-                        # Let's use the full logic from PPA tab's for loop to ensure consistency.
-                        
-                        # Re-running daily optimization for the whole dataset for hybrid cost.
-                        # This is inefficient; the `calculate_metrics_for_country` function handles this
-                        # so the main tab can just display results from session state after its initial run.
-                        # The session state variables will be updated by the actual calculations.
+                # Update session state with results from the calculation function
+                st.session_state.total_cost_base = calculated_results["Total Spot Cost (€)"]
+                st.session_state.total_demand_mwh = calculated_results["Total Demand (MWh)"]
+                st.session_state.total_co2_emissions_tonnes = calculated_results["Total CO2 Emissions (tonnes CO2eq)"]
+                st.session_state.battery_adjusted_cost = calculated_results["Total Cost with Battery (€)"]
+                st.session_state.total_hybrid_cost = calculated_results["Total Cost (Spot + PPA, with Battery) (€)"] # Updated to new key
+                st.session_state.total_spot_ppa_no_battery_cost = calculated_results["Total Cost (Spot + PPA, No Battery) (€)"] # NEW
 
-                        # For simplification in main tab, we'll assume a basic hybrid cost if battery is on.
-                        # The `calculate_metrics_for_country` function is the source of truth.
-                        pass # This loop should ideally be within a function or pre-calculated and stored.
-
-                # Update the session state with the actual total hybrid cost if it was calculated by the optimization.
-                # This needs to be done after the full optimization logic in tab1, or by calling `calculate_metrics_for_country` here.
-                # For simplicity, we'll let the initial values propagate from tab1, and tab5 will recalculate properly.
-                
                 # Store demand_df and price_df in session state for PPA Analysis tab
-                st.session_state.demand_df = demand_df
+                st.session_state.demand_df = demand_df 
                 st.session_state.price_df = price_df
 
         except Exception as e:
@@ -470,6 +438,7 @@ with tab1:
             st.session_state.total_demand_mwh = None
             st.session_state.battery_adjusted_cost = None
             st.session_state.total_hybrid_cost = None
+            st.session_state.total_spot_ppa_no_battery_cost = None # NEW
             st.session_state.total_co2_emissions_tonnes = None
             merged_df = None
 
@@ -511,10 +480,15 @@ with tab1:
 
             with top_col2:
                 try:
-                    if 'merged_df' in locals() and merged_df is not None:
-                        merged_df["month"] = merged_df["timestamp"].dt.strftime("%b")
+                    if st.session_state.demand_df is not None and st.session_state.price_df is not None:
+                        plot_df = pd.merge(st.session_state.price_df, st.session_state.demand_df, on="timestamp")
+                        if "Grid_Price_EUR_per_MWh" in plot_df.columns:
+                            plot_df["price"] = plot_df["Grid_Price_EUR_per_MWh"]
+                        plot_df["hourly_cost"] = (plot_df["price"] / 1000) * plot_df["demand_kWh"]
+
+                        plot_df["month"] = plot_df["timestamp"].dt.strftime("%b")
                         month_order = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-                        monthly_costs = merged_df.groupby("month")["hourly_cost"].sum().reindex(month_order)
+                        monthly_costs = plot_df.groupby("month")["hourly_cost"].sum().reindex(month_order)
                         
                         fig_month = px.bar(
                             x=monthly_costs.index,
@@ -530,11 +504,11 @@ with tab1:
 
             with top_col3:
                 try:
-                    if 'merged_df' in locals() and merged_df is not None:
+                    if st.session_state.price_df is not None:
                         fig_hourly = px.line(
-                            merged_df,
+                            st.session_state.price_df,
                             x="timestamp",
-                            y="price",
+                            y="price", 
                             labels={"timestamp": "Time", "price": "€/MWh"},
                             title="Hourly Spot Price Trend"
                         )
@@ -556,10 +530,49 @@ with tab1:
                         margin-top: 30px;
                         box-shadow: 2px 2px 6px rgba(0, 0, 0, 0.05);
                     ">
-                        <h4 style="margin-bottom: 10px;">Total Energy Cost with Battery</h4>
+                        <h4 style="margin-bottom: 10px;">Total Energy Cost (Spot + Battery)</h4>
                         <h2 style="color: #287a4d;">€ {st.session_state.battery_adjusted_cost:,.2f}</h2>
                     </div>
                 """, unsafe_allow_html=True)
+            
+            # Display the new "Spot + PPA (No Battery)" cost
+            if st.session_state.total_spot_ppa_no_battery_cost is not None:
+                 st.markdown(f"""
+                    <div style="
+                        background-color: #ffe0b2;
+                        padding: 20px;
+                        border-radius: 10px;
+                        border: 1px solid #ffcc80;
+                        width: 100%;
+                        text-align: center;
+                        margin-top: 30px;
+                        box-shadow: 2px 2px 6px rgba(0, 0, 0, 0.05);
+                    ">
+                        <h4 style="margin-bottom: 10px;">Total Energy Cost (Spot + PPA, No Battery)</h4>
+                        <h2 style="color: #e67300;">€ {st.session_state.total_spot_ppa_no_battery_cost:,.2f}</h2>
+                    </div>
+                 """, unsafe_allow_html=True)
+
+            # Display "Spot + PPA (with Battery)" if applicable
+            # Note: total_hybrid_cost in session_state now specifically holds "Spot+PPA with Battery" cost if battery is enabled.
+            if use_battery and st.session_state.total_hybrid_cost is not None: 
+                 st.markdown(f"""
+                    <div style="
+                        background-color: #e6f0fa;
+                        padding: 20px;
+                        border-radius: 10px;
+                        border: 1px solid #a3c4dc;
+                        width: 100%;
+                        text-align: center;
+                        margin-top: 30px;
+                        box-shadow: 2px 2px 6px rgba(0, 0, 0, 0.05);
+                    ">
+                        <h4 style="margin-bottom: 10px;">Total Energy Cost (Spot + PPA, with Battery)</h4>
+                        <h2 style="color: #1f78b4;">€ {st.session_state.total_hybrid_cost:,.2f}</h2>
+                    </div>
+                 """, unsafe_allow_html=True)
+
+
         else:
             st.info("Please select Demand Profile, Year, and Country to see optimization results.")
     else:
@@ -591,7 +604,8 @@ with tab2:
 
     if demand_df_ppa is not None and price_df_ppa is not None:
         try:
-            ppa_cost = (demand_df_ppa["demand_kWh"] * (ppa_price_eur_mwh / 1000)).sum()
+            total_annual_demand_mwh = (demand_df_ppa["demand_kWh"].sum() / 1000)
+            pure_ppa_cost = total_annual_demand_mwh * ppa_price_eur_mwh
 
             col1, col2, col3 = st.columns(3)
 
@@ -610,7 +624,7 @@ with tab2:
                 if _use_battery and st.session_state.battery_adjusted_cost is not None:
                     st.markdown(f"""
                         <div style="background-color: #e6f4ea; padding: 20px; border-radius: 10px; border: 1px solid #a0d0b0; text-align: center;">
-                            <h4>Total Cost with Battery</h4>
+                            <h4>Total Cost (Spot + Battery)</h4>
                             <h2 style='color: #287a4d;'>€ {st.session_state.battery_adjusted_cost:,.2f}</h2>
                         </div>
                     """, unsafe_allow_html=True)
@@ -620,8 +634,8 @@ with tab2:
             with col3:
                 st.markdown(f"""
                     <div style="background-color: #fff4e6; padding: 20px; border-radius: 10px; border: 1px solid #d8b08c; text-align: center;">
-                        <h4>Total Cost with PPA</h4>
-                        <h2 style='color: #e67300;'>€ {ppa_cost:,.2f}</h2>
+                        <h4>Total Full PPA Coverage Cost</h4>
+                        <h2 style='color: #e67300;'>€ {pure_ppa_cost:,.2f}</h2>
                     </div>
                 """, unsafe_allow_html=True)
 
@@ -639,7 +653,7 @@ with tab2:
             merged_df_ppa['battery_cost'] = 0.0
             merged_df_ppa['hedge_settlement'] = 0.0
             merged_df_ppa['spot_cost'] = 0.0
-            merged_df_ppa['hybrid_cost'] = 0.0
+            merged_df_ppa['hybrid_cost_hourly'] = 0.0 # Renamed for clarity here too
             merged_df_ppa['charge_discharge'] = 0.0
             
             _battery_capacity = st.session_state.get('battery_capacity', 1.0)
@@ -675,7 +689,8 @@ with tab2:
                     
                     remaining_demand_after_battery = demand_mwh - battery_available
                     
-                    hedge_used_hourly = min(remaining_demand_after_battery, hedge_volume / 24)
+                    # CORRECTED: Use hedge_volume directly as hourly PPA capacity
+                    hedge_used_hourly = min(remaining_demand_after_battery, hedge_volume)
                     
                     spot_used_hourly = max(0.0, remaining_demand_after_battery - hedge_used_hourly)
 
@@ -687,29 +702,35 @@ with tab2:
                     merged_df_ppa.at[idx, 'hedge_settlement'] = (ppa_price_eur_mwh - spot_price) * hedge_used_hourly
                     merged_df_ppa.at[idx, 'spot_cost'] = spot_price * spot_used_hourly
                     
-                    merged_df_ppa.at[idx, 'hybrid_cost'] = (
+                    merged_df_ppa.at[idx, 'hybrid_cost_hourly'] = ( # Updated name
                         merged_df_ppa.at[idx, 'spot_cost']
                         + (ppa_price_eur_mwh * hedge_used_hourly)
                     )
                     merged_df_ppa.at[idx, 'charge_discharge'] = charge_discharge
 
-            st.session_state.total_hybrid_cost = merged_df_ppa['hybrid_cost'].sum()
-
-            if st.session_state.total_hybrid_cost is not None:
+            # Display the costs consistent with Tab1 calculations
+            if st.session_state.total_hybrid_cost is not None and _use_battery: 
                 st.markdown(f"""
                     <div style="background-color: #e6f0fa; padding: 20px; border-radius: 10px; border: 1px solid #a3c4dc; text-align: center; margin-top: 30px;">
-                        <h4>Hybrid Strategy Optimized Cost</h4>
-                        <p style='font-size: 0.9em; color: #666;'>(Spot + Battery + CfD)</p>
+                        <h4>Total Cost (Spot + PPA, with Battery)</h4>
                         <h2 style='color: #1f78b4;'>€ {st.session_state.total_hybrid_cost:,.2f}</h2>
                     </div>
                 """, unsafe_allow_html=True)
+            elif st.session_state.total_spot_ppa_no_battery_cost is not None and not _use_battery:
+                 st.markdown(f"""
+                    <div style="background-color: #ffe0b2; padding: 20px; border-radius: 10px; border: 1px solid #ffcc80; text-align: center; margin-top: 30px;">
+                        <h4>Total Cost (Spot + PPA, No Battery)</h4>
+                        <h2 style="color: #e67300;">€ {st.session_state.total_spot_ppa_no_battery_cost:,.2f}</h2>
+                    </div>
+                 """, unsafe_allow_html=True)
             else:
                 st.info("Hybrid strategy cost not available. Please configure optimization inputs.")
 
+            # Update the table display to reflect hybrid_cost_hourly in merged_df_ppa
             hybrid_table = merged_df_ppa[[
-                "timestamp", "battery_used_mwh", "hedge_used_mwh", "spot_used_mwh", "hybrid_cost"
+                "timestamp", "battery_used_mwh", "hedge_used_mwh", "spot_used_mwh", "hybrid_cost_hourly" # Updated name
             ]].copy()
-            hybrid_table.rename(columns={"hybrid_cost": "Hourly Cost (€)"}, inplace=True)
+            hybrid_table.rename(columns={"hybrid_cost_hourly": "Hourly Cost (€)"}, inplace=True) # Updated name
 
             st.markdown("<h4 style='margin-top: 30px;'>Hybrid Dispatch Allocation (Hourly)</h4>", unsafe_allow_html=True)
             st.dataframe(hybrid_table, use_container_width=True, hide_index=True)
@@ -836,6 +857,16 @@ with tab4:
                         <h3 style='color:#2c6e91;'>€ {lcoe:.2f} / MWh</h3>
                     </div>
                 """, unsafe_allow_html=True)
+            
+            # Display LCOE for Spot + PPA (No Battery)
+            if st.session_state.total_spot_ppa_no_battery_cost is not None:
+                lcoe_spot_ppa_no_battery = st.session_state.total_spot_ppa_no_battery_cost / st.session_state.total_demand_mwh
+                st.markdown(f"""
+                    <div style="background-color: #ffe0b2; padding: 15px; border-radius: 10px; border: 1px solid #ffcc80; width: 100%; text-align: center; margin-top: 10px;">
+                        <h4 style='margin-bottom: 5px;'>LCOE (Spot + PPA, No Battery)</h4>
+                        <h3 style='color:#e67300;'>€ {lcoe_spot_ppa_no_battery:.2f} / MWh</h3>
+                    </div>
+                """, unsafe_allow_html=True)
 
             if st.session_state.battery_adjusted_cost is not None:
                 battery_lcoe = st.session_state.battery_adjusted_cost / st.session_state.total_demand_mwh
@@ -846,11 +877,12 @@ with tab4:
                     </div>
                 """, unsafe_allow_html=True)
 
-            if st.session_state.total_hybrid_cost is not None:
+            # Display LCOE for Spot + PPA (with Battery)
+            if st.session_state.total_hybrid_cost is not None: # This is now "Spot + PPA with Battery"
                 hybrid_lcoe = st.session_state.total_hybrid_cost / st.session_state.total_demand_mwh
                 st.markdown(f"""
                     <div style="background-color: #f5f8ff; padding: 15px; border-radius: 10px; border: 1px solid #aac4e0; width: 100%; text-align: center; margin-top: 10px;">
-                        <h4 style='margin-bottom: 5px;'>LCOE (Spot + Battery + PPA)</h4>
+                        <h4 style='margin-bottom: 5px;'>LCOE (Spot + PPA, with Battery)</h4>
                         <h3 style='color:#1f78b4;'>€ {hybrid_lcoe:.2f} / MWh</h3>
                     </div>
                 """, unsafe_allow_html=True)
@@ -941,12 +973,15 @@ with tab5: # New Comparison tab
             results_df = pd.DataFrame(comparison_results)
             # Reorder columns for better display
             cols = ["Country", "Year", "Demand Profile",
-                    "Total Spot Cost (€)", "Total Cost with Battery (€)", "Total Hybrid Cost (€)",
-                    "LCOE (Spot) (€/MWh)", "LCOE (Battery) (€/MWh)", "LCOE (Hybrid) (€/MWh)",
+                    "Total Spot Cost (€)", "Total Cost with Battery (€)",
+                    "Total Cost (Spot + PPA, No Battery) (€)", # New column
+                    "Total Cost (Spot + PPA, with Battery) (€)", # Renamed column
+                    "LCOE (Spot) (€/MWh)", "LCOE (Spot + PPA, No Battery) (€/MWh)", # New column
+                    "LCOE (Battery) (€/MWh)", "LCOE (Spot + PPA, with Battery) (€/MWh)", # Renamed column
                     "Total CO2 Emissions (tonnes CO2eq)"]
             
             # Filter out columns that are all None (e.g., if battery not used)
-            display_cols = [col for col in cols if not results_df[col].isnull().all()]
+            display_cols = [col for col in cols if col in results_df.columns and not results_df[col].isnull().all()]
             results_df = results_df[display_cols]
 
 
@@ -956,7 +991,7 @@ with tab5: # New Comparison tab
             st.subheader("Visual Comparison")
 
             # Bar chart for Total Costs
-            cost_columns_plot = [col for col in ["Total Spot Cost (€)", "Total Cost with Battery (€)", "Total Hybrid Cost (€)"] if col in results_df.columns and not results_df[col].isnull().all()]
+            cost_columns_plot = [col for col in ["Total Spot Cost (€)", "Total Cost with Battery (€)", "Total Cost (Spot + PPA, No Battery) (€)", "Total Cost (Spot + PPA, with Battery) (€)"] if col in results_df.columns and not results_df[col].isnull().all()]
             if cost_columns_plot:
                 cost_df_plot = results_df.melt(id_vars=["Country"], value_vars=cost_columns_plot, var_name="Cost Type", value_name="Cost (€)")
                 fig_costs = px.bar(cost_df_plot, x="Country", y="Cost (€)", color="Cost Type",
@@ -967,7 +1002,7 @@ with tab5: # New Comparison tab
 
 
             # Bar chart for LCOE
-            lcoe_columns_plot = [col for col in ["LCOE (Spot) (€/MWh)", "LCOE (Battery) (€/MWh)", "LCOE (Hybrid) (€/MWh)"] if col in results_df.columns and not results_df[col].isnull().all()]
+            lcoe_columns_plot = [col for col in ["LCOE (Spot) (€/MWh)", "LCOE (Spot + PPA, No Battery) (€/MWh)", "LCOE (Battery) (€/MWh)", "LCOE (Spot + PPA, with Battery) (€/MWh)"] if col in results_df.columns and not results_df[col].isnull().all()]
             if lcoe_columns_plot:
                 lcoe_df_plot = results_df.melt(id_vars=["Country"], value_vars=lcoe_columns_plot, var_name="LCOE Type", value_name="LCOE (€/MWh)")
                 fig_lcoe = px.bar(lcoe_df_plot, x="Country", y="LCOE (€/MWh)", color="LCOE Type",
